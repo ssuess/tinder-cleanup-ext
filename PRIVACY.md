@@ -4,15 +4,15 @@
 
 ## What data the extension accesses
 
-Tinder Cleanup reads match data (names, photos, match dates, message counts) from API responses that your browser already receives when you use tinder.com. It does not make any additional API calls to collect data.
+Tinder Cleanup reads match data (names, photos, match dates, message counts, distances) from API responses that your browser already receives when you use tinder.com. It makes additional API calls to collect data only when you click "Load distances": it then requests the profiles of your matches from Tinder to read their distance.
 
 ## How data is stored
 
-All match data is stored locally in your browser using `chrome.storage.local`. Data is cleared automatically each time you reload tinder.com.
+All match data is stored locally in your browser using `chrome.storage.local`. Match data is cleared automatically each time you reload tinder.com. Distances are stored separately and expire after 24 hours.
 
 ## What data is transmitted
 
-**None.** Tinder Cleanup does not send any data to any external server, analytics service, or third party. The only network requests the extension makes are unmatch API calls to Tinder's servers, initiated explicitly by you through the Execute button.
+**None.** Tinder Cleanup does not send any data to any external server, analytics service, or third party. The only network requests the extension makes go to Tinder's servers and are initiated explicitly by you: unmatch calls through the Execute button and profile lookups through the Load distances button.
 
 ## Permissions used
 
@@ -23,7 +23,7 @@ All match data is stored locally in your browser using `chrome.storage.local`. D
 
 ## Data retention
 
-Match data is held only for the duration of your browser session and is cleared on each page reload. Filter settings persist across sessions until you change them.
+Match data is held only for the duration of your browser session and is cleared on each page reload. Distances are ignored after 24 hours and removed the next time a distance is saved. Filter settings persist across sessions until you change them.
 
 ## Contact
 

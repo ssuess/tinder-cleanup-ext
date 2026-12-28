@@ -105,6 +105,31 @@ async function handleTinderResponse(url: string, response: Response) {
     const data = parseMessages(matchId, json);
     if (data) postMatches([data]);
   }
+
+  // Profile, loaded by Tinder when a conversation is opened: GET /user/{id}
+  const profileMatch = url.match(/\/user\/([0-9a-f]{24})(\?|$)/);
+  if (profileMatch && response.ok) {
+    const distanceKm = parseDistance(await response.json());
+    if (distanceKm !== undefined) {
+      window.postMessage(
+        {
+          source: "tinder-cleanup-injected",
+          type: "PROFILE_DISTANCE",
+          personId: profileMatch[1],
+          distanceKm,
+        },
+        "*"
+      );
+    }
+  }
+}
+
+/** Distance in km, null if the person doesn't share it, undefined if this isn't a profile */
+function parseDistance(json: any): number | null | undefined {
+  const user = json?.results ?? json?.data;
+  if (!user?._id) return undefined;
+  if (user.hide_distance || typeof user.distance_mi !== "number") return null;
+  return Math.round(user.distance_mi * 1.609344);
 }
 
 function parseMatchList(json: any): MatchData[] {
@@ -127,6 +152,8 @@ function parseMatchList(json: any): MatchData[] {
 
       matches.push({
         matchId: m._id ?? m.id,
+        personId: m.person?._id ?? "",
+        hideDistance: m.person?.hide_distance === true,
         matchDate: m.created_date ?? m.createdDate ?? new Date().toISOString(),
         lastMessageTimestamp:
           lastMsg?.sent_date ?? lastMsg?.sentDate ??
@@ -164,6 +191,8 @@ function parseMessages(matchId: string, json: any): MatchData | null {
 
   return {
     matchId,
+    personId: "",
+    hideDistance: false,
     matchDate: "",
     lastMessageTimestamp: lastMsg?.sent_date ?? lastMsg?.sentDate ?? null,
     lastMessageFromMe: null,
@@ -251,6 +280,30 @@ async function executeUnmatchRequest(matchId: string): Promise<ProxyResult> {
   };
 }
 
+async function executeProfileRequest(personId: string): Promise<ProxyResult> {
+  if (!storedAuthToken) {
+    return { requestId: "", ok: false, error: "No auth token captured yet" };
+  }
+  const response = await originalFetch.call(
+    window,
+    `${TINDER_API}/user/${personId}?locale=en`,
+    { method: "GET", headers: buildProxyHeaders() }
+  );
+  if (!response.ok) {
+    return {
+      requestId: "",
+      ok: false,
+      status: response.status,
+      error: `Loading profile failed: ${response.status} ${response.statusText}`,
+    };
+  }
+  const distanceKm = parseDistance(await response.json());
+  if (distanceKm === undefined) {
+    return { requestId: "", ok: false, status: response.status, error: "Unexpected profile response from Tinder" };
+  }
+  return { requestId: "", ok: true, status: response.status, distanceKm };
+}
+
 function postProxyResult(requestId: string, result: ProxyResult) {
   window.postMessage(
     {
@@ -277,6 +330,8 @@ window.addEventListener("message", async (event) => {
       result = await executeBrowse(command.matchId);
     } else if (command.type === "PROXY_UNMATCH") {
       result = await executeUnmatchRequest(command.matchId);
+    } else if (command.type === "PROXY_PROFILE") {
+      result = await executeProfileRequest(command.personId);
     } else {
       return;
     }

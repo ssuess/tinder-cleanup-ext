@@ -14,6 +14,7 @@ Chrome extension to mass-unmatch Tinder matches based on configurable rules.
   - Inactive for X days
   - No reply in X days (you sent the last message)
   - Empty — zero messages exchanged
+  - Farther than X km away
 - **Preview before deleting** — see who will be unmatched with names, photos, match dates, and which rules triggered
 - **Selective unmatching** — checkboxes to deselect anyone you want to keep
 - **Click profile photos** to open that conversation in Tinder
@@ -33,6 +34,8 @@ Chrome extension to mass-unmatch Tinder matches based on configurable rules.
 **Don't lower the delay settings below the defaults (30–45 seconds).** Shorter delays increase the chance that Tinder flags your account for unusual activity. The extension will warn you if you set delays below 30 seconds. The hard minimum is 10 seconds.
 
 The extension can only see matches that Tinder has loaded in your browser. To include older matches, scroll down through your match list on tinder.com before running a preview.
+
+**The distance filter needs extra requests.** Tinder's match list doesn't contain distances, only the individual profiles do. The preview therefore offers a "Load distances" button that requests the missing profiles one by one (one every 3 seconds, only for matches that pass your other rules). Opening a conversation in Tinder also picks up the distance. Loaded distances are kept for 24 hours. Matches with an unknown or hidden distance are never selected by this rule.
 
 ## Install from Chrome Web Store
 

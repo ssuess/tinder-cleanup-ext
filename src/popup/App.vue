@@ -95,6 +95,22 @@
               <q-checkbox v-model="config.rules.empty" dense size="sm" />
               <span class="text-body2">Empty — zero messages</span>
             </div>
+
+            <!-- Distance -->
+            <div class="row items-center no-wrap q-gutter-sm">
+              <q-checkbox v-model="distanceEnabled" dense size="sm" />
+              <span class="text-body2">Farther than</span>
+              <q-input
+                v-model.number="config.rules.fartherThanKm"
+                type="number"
+                dense
+                outlined
+                style="width: 70px"
+                :disable="!distanceEnabled"
+                :min="1"
+              />
+              <span class="text-body2">km away</span>
+            </div>
           </q-card-section>
 
           <!-- Contradiction warning -->
@@ -208,6 +224,53 @@
           {{ executeError }}
         </q-banner>
 
+        <!-- Distance lookup -->
+        <q-card v-if="distanceLoad.running" flat bordered>
+          <q-card-section>
+            <div class="row items-center justify-between q-mb-xs">
+              <div class="text-body2">
+                Loading distances: {{ distanceLoad.done }} / {{ distanceLoad.total }}
+              </div>
+              <q-btn label="Stop" dense flat size="sm" color="primary" @click="stopLoadingDistances" />
+            </div>
+            <q-linear-progress
+              :value="distanceLoad.total ? distanceLoad.done / distanceLoad.total : 0"
+              color="primary"
+              track-color="grey-3"
+              rounded
+            />
+          </q-card-section>
+        </q-card>
+        <q-banner
+          v-else-if="previewRan && !session.running && (missingDistance > 0 || hiddenDistance > 0)"
+          dense
+          rounded
+          class="bg-blue-1 text-blue-10 text-caption"
+        >
+          <div v-if="distanceLoad.error" class="text-negative">{{ distanceLoad.error }}</div>
+          <div v-if="distancesUpdated">
+            New distances loaded. Click Preview to update the list.
+          </div>
+          <template v-else>
+            <div v-if="missingDistance > 0">
+              Distance not loaded yet: {{ missingDistance }} (not in the list)
+            </div>
+            <div v-if="hiddenDistance > 0">
+              Distance not shared: {{ hiddenDistance }} (skipped)
+            </div>
+          </template>
+          <template v-if="missingDistance > 0 && !distancesUpdated" v-slot:action>
+            <q-btn
+              :label="`Load distances (~${distanceLoadEstimate})`"
+              dense
+              flat
+              size="sm"
+              color="primary"
+              @click="loadDistances"
+            />
+          </template>
+        </q-banner>
+
         <!-- Progress -->
         <q-card v-if="session.running || session.queue.length > 0" flat bordered>
           <q-card-section class="q-pb-none">
@@ -309,6 +372,9 @@
                   <template v-if="m.lastMessageTimestamp">
                     · Last msg {{ formatDate(m.lastMessageTimestamp) }}
                   </template>
+                  <template v-if="m.distanceKm != null">
+                    · {{ m.distanceKm }} km away
+                  </template>
                 </q-item-label>
                 <div class="q-mt-xs q-gutter-xs">
                   <q-badge
@@ -376,8 +442,9 @@ import type {
   UserConfig,
   SessionState,
   UnmatchQueueItem,
+  DistanceLoadState,
 } from "../types";
-import { DEFAULT_CONFIG } from "../types";
+import { DEFAULT_CONFIG, DISTANCE_DELAY_MS } from "../types";
 
 // ── Reactive state ──────────────────────────────────────────────────────────
 
@@ -390,6 +457,7 @@ const status = ref({
     completedCount: 0,
     startedAt: null as string | null,
   } as SessionState,
+  distanceLoad: { running: false, done: 0, loaded: 0, total: 0, error: null } as DistanceLoadState,
 });
 
 const config = ref<UserConfig>(structuredClone(DEFAULT_CONFIG));
@@ -400,11 +468,15 @@ const previewRan = ref(false);
 const refreshing = ref(false);
 const selectedIds = ref(new Set<string>());
 const executeError = ref<string | null>(null);
+const missingDistance = ref(0);
+const hiddenDistance = ref(0);
+const distancesUpdated = ref(false);
 
 // Checkbox toggles for optional numeric fields
 const matchAgeEnabled = ref(false);
 const inactiveEnabled = ref(false);
 const noResponseEnabled = ref(false);
+const distanceEnabled = ref(false);
 
 // Sync checkboxes with config
 watch(matchAgeEnabled, (v) => {
@@ -421,6 +493,11 @@ watch(noResponseEnabled, (v) => {
   if (!v) config.value.rules.noResponseDays = null;
   else if (config.value.rules.noResponseDays == null)
     config.value.rules.noResponseDays = 7;
+});
+watch(distanceEnabled, (v) => {
+  if (!v) config.value.rules.fartherThanKm = null;
+  else if (config.value.rules.fartherThanKm == null)
+    config.value.rules.fartherThanKm = 50;
 });
 const ruleWarning = computed(() => {
   const r = config.value.rules;
@@ -461,6 +538,20 @@ const delayWarning = computed(() => {
 });
 
 const session = computed(() => status.value.session);
+const distanceLoad = computed(() => status.value.distanceLoad);
+
+const distanceLoadEstimate = computed(() =>
+  formatDuration((missingDistance.value * DISTANCE_DELAY_MS) / 1000)
+);
+
+// The list is not refreshed by itself: a new preview selects everyone again,
+// which would undo what the user has unchecked in the meantime.
+watch(
+  () => distanceLoad.value.loaded,
+  (loaded) => {
+    if (loaded > 0) distancesUpdated.value = true;
+  }
+);
 
 const completedCount = computed(
   () => session.value.queue.filter((q) => q.status === "done" || q.status === "failed").length
@@ -483,6 +574,7 @@ async function refreshStatus() {
     status.value.matchCount = res.payload.matchCount;
     status.value.contentScriptActive = res.payload.contentScriptActive;
     status.value.session = res.payload.session;
+    status.value.distanceLoad = res.payload.distanceLoad;
   }
   const logRes = await send({ type: "GET_SESSION_LOG" });
   if (logRes?.payload) {
@@ -497,6 +589,7 @@ async function loadConfig() {
     matchAgeEnabled.value = config.value.rules.matchOlderThanDays != null;
     inactiveEnabled.value = config.value.rules.inactiveDays != null;
     noResponseEnabled.value = config.value.rules.noResponseDays != null;
+    distanceEnabled.value = config.value.rules.fartherThanKm != null;
   }
 }
 
@@ -513,11 +606,25 @@ async function preview() {
   const res = await send({ type: "PREVIEW_RULES", payload: config.value.rules });
   if (res?.payload) {
     previewMatches.value = res.payload;
+    missingDistance.value = res.missingDistance;
+    hiddenDistance.value = res.hiddenDistance;
+    distancesUpdated.value = false;
     // Auto-select all on fresh preview
     selectedIds.value = new Set(res.payload.map((m: PreviewMatch) => m.matchId));
   }
   previewRan.value = true;
   previewing.value = false;
+}
+
+async function loadDistances() {
+  const res = await send({ type: "LOAD_DISTANCES", payload: config.value.rules });
+  executeError.value = res?.error ?? null;
+  await refreshStatus();
+}
+
+async function stopLoadingDistances() {
+  await send({ type: "STOP_LOAD_DISTANCES" });
+  await refreshStatus();
 }
 
 function toggleSelect(matchId: string, checked: boolean) {

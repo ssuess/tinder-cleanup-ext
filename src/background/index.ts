@@ -13,8 +13,10 @@ import type {
   Message,
   ProxyCommand,
   ProxyResult,
+  DistanceEntry,
+  DistanceLoadState,
 } from "../types";
-import { DEFAULT_CONFIG } from "../types";
+import { DEFAULT_CONFIG, DISTANCE_DELAY_MS } from "../types";
 
 // ── State ───────────────────────────────────────────────────────────────────
 
@@ -28,6 +30,14 @@ let session: SessionState = {
   queue: [],
   completedCount: 0,
   startedAt: null,
+};
+
+let distanceLoad: DistanceLoadState = {
+  running: false,
+  done: 0,
+  loaded: 0,
+  total: 0,
+  error: null,
 };
 
 let unmatchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -44,6 +54,28 @@ async function getMatches(): Promise<Record<string, MatchData>> {
 
 async function saveMatches(matches: Record<string, MatchData>) {
   await chrome.storage.local.set({ matches });
+}
+
+// Distances live outside "matches" so they survive a Tinder reload and don't
+// have to be requested again. People move, so entries expire after a day.
+const DISTANCE_MAX_AGE_MS = 86_400_000;
+
+async function getDistances(): Promise<Record<string, DistanceEntry>> {
+  const result = await chrome.storage.local.get("distances");
+  const all: Record<string, DistanceEntry> = result.distances ?? {};
+  const cutoff = Date.now() - DISTANCE_MAX_AGE_MS;
+  return Object.fromEntries(
+    Object.entries(all).filter(([, entry]) => entry.fetchedAt > cutoff)
+  );
+}
+
+function saveDistance(personId: string, km: number | null): Promise<void> {
+  ingestionQueue = ingestionQueue.then(async () => {
+    const distances = await getDistances();
+    distances[personId] = { km, fetchedAt: Date.now() };
+    await chrome.storage.local.set({ distances });
+  });
+  return ingestionQueue;
 }
 
 async function getConfig(): Promise<UserConfig> {
@@ -71,6 +103,8 @@ async function ingestMatches(incoming: MatchData[]) {
     } else {
       stored[m.matchId] = {
         ...existing,
+        personId: m.personId || existing.personId,
+        hideDistance: m.hideDistance || existing.hideDistance,
         matchDate: m.matchDate || existing.matchDate,
         lastMessageTimestamp:
           m.lastMessageTimestamp ?? existing.lastMessageTimestamp,
@@ -94,7 +128,20 @@ async function ingestMatches(incoming: MatchData[]) {
 
 // ── Rules engine ────────────────────────────────────────────────────────────
 
-function getMatchedRules(match: MatchData, rules: FilterRule): string[] {
+/** undefined = not looked up yet, null = person doesn't share it */
+function getDistanceKm(
+  match: MatchData,
+  distances: Record<string, DistanceEntry>
+): number | null | undefined {
+  if (match.hideDistance) return null;
+  return distances[match.personId]?.km;
+}
+
+function getMatchedRules(
+  match: MatchData,
+  rules: FilterRule,
+  distanceKm: number | null | undefined
+): string[] {
   const now = Date.now();
   const dayMs = 86_400_000;
   const passed: string[] = [];
@@ -145,19 +192,61 @@ function getMatchedRules(match: MatchData, rules: FilterRule): string[] {
     }
   }
 
+  if (rules.fartherThanKm != null) {
+    // An unknown distance (or an emptied input field) must never select a match
+    if (
+      typeof distanceKm === "number" &&
+      typeof rules.fartherThanKm === "number" &&
+      distanceKm > rules.fartherThanKm
+    ) {
+      passed.push(`${distanceKm} km away (>${rules.fartherThanKm} km)`);
+    } else {
+      failed.push(true);
+    }
+  }
+
   if (passed.length === 0 || failed.length > 0) return [];
   return passed;
 }
 
+/** Does the match satisfy every enabled rule apart from the distance rule? */
+function passesOtherRules(match: MatchData, rules: FilterRule): boolean {
+  const others: FilterRule = { ...rules, fartherThanKm: null };
+  const anyEnabled =
+    others.matchOlderThanDays != null ||
+    others.inactiveDays != null ||
+    others.noResponseDays != null ||
+    others.empty;
+  return !anyEnabled || getMatchedRules(match, others, undefined).length > 0;
+}
+
+/** Matches the distance rule can't judge, split by the reason */
+async function findUnknownDistances(rules: FilterRule) {
+  const missing: MatchData[] = [];
+  const hidden: MatchData[] = [];
+  if (rules.fartherThanKm == null) return { missing, hidden };
+
+  const distances = await getDistances();
+  for (const m of Object.values(await getMatches())) {
+    const km = getDistanceKm(m, distances);
+    if (typeof km === "number" || !passesOtherRules(m, rules)) continue;
+    if (km === undefined && m.personId) missing.push(m);
+    else hidden.push(m);
+  }
+  return { missing, hidden };
+}
+
 async function evaluateRules(rules: FilterRule): Promise<PreviewMatch[]> {
   const stored = await getMatches();
+  const distances = await getDistances();
   const allMatches = Object.values(stored);
 
   const results: PreviewMatch[] = [];
   for (const m of allMatches) {
-    const matchedRules = getMatchedRules(m, rules);
+    const distanceKm = getDistanceKm(m, distances);
+    const matchedRules = getMatchedRules(m, rules, distanceKm);
     if (matchedRules.length > 0) {
-      results.push({ ...m, matchedRules });
+      results.push({ ...m, matchedRules, distanceKm });
     }
   }
 
@@ -188,9 +277,10 @@ function sendProxyCommand(command: ProxyCommand): Promise<ProxyResult> {
       reject(new Error(`Proxy command ${command.type} timed out after ${PROXY_TIMEOUT_MS / 1000}s`));
     }, PROXY_TIMEOUT_MS);
 
+    const { type, ...payload } = command;
     chrome.tabs.sendMessage(
       tinderTabId,
-      { type: command.type, payload: { requestId: command.requestId, matchId: command.matchId } },
+      { type, payload },
       (response) => {
         clearTimeout(timer);
         if (chrome.runtime.lastError) {
@@ -201,6 +291,63 @@ function sendProxyCommand(command: ProxyCommand): Promise<ProxyResult> {
       }
     );
   });
+}
+
+// ── Distance loader ─────────────────────────────────────────────────────────
+
+const MAX_CONSECUTIVE_FAILURES = 3;
+
+/**
+ * Tinder's match list has no distance, only the single profile does. So look up
+ * the profiles one by one, but only for matches the other rules would select.
+ */
+async function loadDistances(rules: FilterRule): Promise<void> {
+  stopLoadingDistances();
+  const run: DistanceLoadState = { running: true, done: 0, loaded: 0, total: 0, error: null };
+  distanceLoad = run;
+
+  const { missing } = await findUnknownDistances(rules);
+  run.total = missing.length;
+  let failures = 0;
+
+  for (const match of missing) {
+    if (run.done > 0) {
+      await new Promise((resolve) => setTimeout(resolve, DISTANCE_DELAY_MS));
+    }
+    if (!run.running) return;
+
+    let result: ProxyResult;
+    try {
+      result = await sendProxyCommand({
+        type: "PROXY_PROFILE",
+        requestId: generateRequestId(),
+        personId: match.personId,
+      });
+    } catch (e: any) {
+      result = { requestId: "", ok: false, error: e.message ?? String(e) };
+    }
+
+    // 404: account no longer exists, so there is no distance to wait for
+    if (result.ok || result.status === 404) {
+      failures = 0;
+      await saveDistance(match.personId, result.distanceKm ?? null);
+      run.loaded++;
+    } else {
+      failures++;
+      const refused = [401, 403, 429].includes(result.status ?? 0);
+      if (refused || failures >= MAX_CONSECUTIVE_FAILURES) {
+        run.error = result.error ?? `Loading distances failed with status ${result.status}`;
+        break;
+      }
+    }
+    run.done++;
+  }
+
+  run.running = false;
+}
+
+function stopLoadingDistances() {
+  distanceLoad.running = false;
 }
 
 // ── Unmatch executor ────────────────────────────────────────────────────────
@@ -343,7 +490,12 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       return { ok: true };
     }
 
+    case "PROFILE_DISTANCE":
+      await saveDistance(message.payload.personId, message.payload.distanceKm);
+      return { ok: true };
+
     case "CLEAR_MATCHES":
+      stopLoadingDistances();
       await saveMatches({});
       session = {
         running: false,
@@ -374,6 +526,7 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
             contentScriptAliveAt != null &&
             Date.now() - contentScriptAliveAt < ALIVE_TIMEOUT_MS,
           session,
+          distanceLoad,
         },
       };
     }
@@ -388,8 +541,27 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
 
     case "PREVIEW_RULES": {
       const results = await evaluateRules(message.payload);
-      return { type: "PREVIEW_RESULT", payload: results };
+      const { missing, hidden } = await findUnknownDistances(message.payload);
+      return {
+        type: "PREVIEW_RESULT",
+        payload: results,
+        missingDistance: missing.length,
+        hiddenDistance: hidden.length,
+      };
     }
+
+    case "LOAD_DISTANCES":
+      if (!tinderTabId) {
+        return {
+          error: "No Tinder tab detected — open Tinder and browse your matches first",
+        };
+      }
+      loadDistances(message.payload);
+      return { ok: true };
+
+    case "STOP_LOAD_DISTANCES":
+      stopLoadingDistances();
+      return { ok: true };
 
     case "EXECUTE_UNMATCH": {
       if (!tinderTabId) {
@@ -397,6 +569,7 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
           error: "No Tinder tab detected — open Tinder and browse your matches first",
         };
       }
+      stopLoadingDistances();
       startUnmatchSession(message.payload.matchInfo ?? message.payload.matchIds.map(
         (id: string) => ({ matchId: id, personName: "Unknown", personPhotoUrl: "" })
       ));

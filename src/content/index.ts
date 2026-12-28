@@ -56,8 +56,12 @@ setInterval(() => {
 // Listen for proxy commands from the background
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
-    if (message.type === "PROXY_BROWSE" || message.type === "PROXY_UNMATCH") {
-      const { requestId, matchId } = message.payload;
+    if (
+      message.type === "PROXY_BROWSE" ||
+      message.type === "PROXY_UNMATCH" ||
+      message.type === "PROXY_PROFILE"
+    ) {
+      const { requestId } = message.payload;
 
       pendingProxyRequests.set(requestId, { callback: sendResponse, createdAt: Date.now() });
 
@@ -65,7 +69,7 @@ chrome.runtime.onMessage.addListener(
       window.postMessage(
         {
           source: "tinder-cleanup-content",
-          command: { type: message.type, requestId, matchId },
+          command: { type: message.type, ...message.payload },
         } satisfies ContentCommand,
         "*"
       );
@@ -105,6 +109,14 @@ window.addEventListener("message", (event) => {
     safeSend({
       type: "MATCH_DELETED",
       payload: { matchId: data.matchId },
+    });
+    return;
+  }
+
+  if (data.type === "PROFILE_DISTANCE") {
+    safeSend({
+      type: "PROFILE_DISTANCE",
+      payload: { personId: data.personId, distanceKm: data.distanceKm },
     });
     return;
   }
